@@ -91,7 +91,7 @@ canvas{display:block}
 <div id="touch">
   <div id="joy"><div id="joyKnob"></div></div>
   <div class="tbtn" id="bBoost"><span class="ico">💨</span>加速</div>
-  <div class="tbtn" id="bGrab"><span class="ico">🦅</span>抢车</div>
+  <div class="tbtn" id="bGrab"><span class="ico">🦶</span>抢车</div>
   <div class="tbtn" id="bKick"><span class="ico">🦶</span>踹飞</div>
   <div class="tbtn" id="bBrake"><span class="ico">🛑</span>刹车</div>
   <div id="bPause">⏸</div>
@@ -139,6 +139,1123 @@ canvas{display:block}
 <script type="importmap">
 {"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js"}}
 </script>
-<!-- GAME_SCRIPT_PLACEHOLDER -->
+<script type="module">
+import * as THREE from 'three';
+
+/* ============================================================
+   PELICAN VICE —— 单文件 3D 抢车模拟器
+   ============================================================ */
+const IS_TOUCH = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+const $ = id => document.getElementById(id);
+const rand = (a,b)=>a+Math.random()*(b-a);
+const pick = arr=>arr[Math.floor(Math.random()*arr.length)];
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const lerp=(a,b,t)=>a+(b-a)*t;
+
+/* ---------------- 车辆图鉴 ---------------- */
+const BIKE_TYPES = {
+  cruiser:{name:'海滨巡航者', max:20, acc:9.5,  turn:2.0, colors:[0x18b7a5,0x2ec4b6,0x12a08f]},
+  bmx:    {name:'BMX 小恶魔', max:25, acc:15,   turn:2.7, colors:[0xff5d8f,0xff8c42,0xf94144]},
+  chopper:{name:'镀铬浪子',   max:31, acc:8,    turn:1.55,colors:[0xc0c8d8,0x8d99ae,0xe5e5e5]},
+  penny:  {name:'复古老爷车', max:23, acc:11.5, turn:2.3, colors:[0x9b5de5,0xf15bb5,0x00bbf9]},
+};
+const typeKeys = Object.keys(BIKE_TYPES);
+
+/* ---------------- 渲染器 / 场景 ---------------- */
+const renderer = new THREE.WebGLRenderer({antialias:!IS_TOUCH, powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio, IS_TOUCH?1.5:2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+$('game').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xbfeaff, 260, 780);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, .1, 1200);
+camera.position.set(0,5,-10);
+
+/* 天空穹顶 */
+{
+  const sky = new THREE.Mesh(
+    new THREE.SphereGeometry(1000, 24, 12),
+    new THREE.ShaderMaterial({
+      side: THREE.BackSide, depthWrite:false,
+      uniforms:{},
+      vertexShader:`varying vec3 vP; void main(){ vP=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`,
+      fragmentShader:`varying vec3 vP;
+        void main(){
+          float h = clamp(vP.y/700.0, 0.0, 1.0);
+          vec3 horizon = vec3(1.0,0.87,0.66);
+          vec3 mid     = vec3(0.55,0.85,1.0);
+          vec3 top     = vec3(0.18,0.62,0.98);
+          vec3 c = mix(horizon, mix(mid, top, smoothstep(0.15,0.7,h)), smoothstep(0.0,0.22,h));
+          gl_FragColor = vec4(c,1.0);
+        }`
+    }));
+  scene.add(sky);
+}
+
+/* 灯光 */
+const hemi = new THREE.HemisphereLight(0xcfeeff, 0xf5d9a8, 0.95);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff2d0, 1.65);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048,2048);
+sun.shadow.camera.left=-70; sun.shadow.camera.right=70;
+sun.shadow.camera.top=70; sun.shadow.camera.bottom=-70;
+sun.shadow.camera.far=400;
+sun.shadow.bias=-0.0004;
+scene.add(sun); scene.add(sun.target);
+
+/* ---------------- 世界常量 ---------------- */
+const ROAD_X = [-210,-140,-70,0,70,140,210];
+const ROAD_Z = [-210,-140,-70,0,70];
+const BLVD_Z = 140;          // 海滨大道
+const SEA_Z  = 178;          // 海岸线
+const WORLD = {xMin:-300, xMax:300, zMin:-250, zMax:172};
+const colliders = [];        // {x,z,hw,hd} AABB
+
+/* ---------------- 地面 / 道路 ---------------- */
+function addBox(w,h,d,color,x,y,z,opts={}){
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d),
+    new THREE.MeshLambertMaterial({color}));
+  m.position.set(x,y,z);
+  m.receiveShadow = !!opts.recv; m.castShadow = !!opts.cast;
+  scene.add(m); return m;
+}
+/* 陆地 */
+{
+  const land = new THREE.Mesh(new THREE.PlaneGeometry(760, 560),
+    new THREE.MeshLambertMaterial({color:0xd9d2b8}));
+  land.rotation.x = -Math.PI/2; land.position.set(0,-0.02,-70);
+  land.receiveShadow = true; scene.add(land);
+}
+/* 沙滩 */
+{
+  const sand = new THREE.Mesh(new THREE.PlaneGeometry(760, 46),
+    new THREE.MeshLambertMaterial({color:0xf6e3b4}));
+  sand.rotation.x=-Math.PI/2; sand.position.set(0,0.0,157);
+  sand.receiveShadow=true; scene.add(sand);
+}
+/* 大海（顶点波浪） */
+let seaGeo;
+{
+  seaGeo = new THREE.PlaneGeometry(1600, 700, 56, 24);
+  seaGeo.rotateX(-Math.PI/2);
+  seaGeo.userData.base = seaGeo.attributes.position.array.slice();
+  const sea = new THREE.Mesh(seaGeo, new THREE.MeshLambertMaterial({color:0x18a7b8}));
+  sea.position.set(0,-0.35,SEA_Z+350); scene.add(sea);
+  /* 浪花线 */
+  const foam = new THREE.Mesh(new THREE.PlaneGeometry(760,5),
+    new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:.55}));
+  foam.rotation.x=-Math.PI/2; foam.position.set(0,0.02,SEA_Z+1); scene.add(foam);
+  foam.userData.isFoam = true; scene.userData.foam = foam;
+}
+/* 道路 */
+function roadStrip(w,l,x,z,rotY=0){
+  const r = new THREE.Mesh(new THREE.PlaneGeometry(w,l),
+    new THREE.MeshLambertMaterial({color:0x4a4f57}));
+  r.rotation.x=-Math.PI/2; r.rotation.z=rotY; r.position.set(x,0.01,z);
+  r.receiveShadow=true; scene.add(r);
+  /* 中线 */
+  const line = new THREE.Mesh(new THREE.PlaneGeometry(0.5,l),
+    new THREE.MeshBasicMaterial({color:0xf7d154}));
+  line.rotation.x=-Math.PI/2; line.rotation.z=rotY; line.position.set(x,0.02,z);
+  scene.add(line);
+}
+for(const x of ROAD_X) roadStrip(12, 400, x, -70);
+for(const z of ROAD_Z) roadStrip(12, 430, 0, z, Math.PI/2);
+/* 海滨大道（更宽） */
+{
+  const b = new THREE.Mesh(new THREE.PlaneGeometry(660,16),
+    new THREE.MeshLambertMaterial({color:0x4a4f57}));
+  b.rotation.x=-Math.PI/2; b.position.set(0,0.015,BLVD_Z);
+  b.receiveShadow=true; scene.add(b);
+  const bl = new THREE.Mesh(new THREE.PlaneGeometry(660,.5),
+    new THREE.MeshBasicMaterial({color:0xf7d154}));
+  bl.rotation.x=-Math.PI/2; bl.position.set(0,0.03,BLVD_Z); scene.add(bl);
+}
+
+/* ---------------- 建筑（带窗贴图） ---------------- */
+function windowTexture(base){
+  const c=document.createElement('canvas'); c.width=128; c.height=256;
+  const g=c.getContext('2d');
+  g.fillStyle='#'+new THREE.Color(base).getHexString(); g.fillRect(0,0,128,256);
+  for(let y=16;y<240;y+=26) for(let x=10;x<118;x+=24){
+    const lit = Math.random()<.3;
+    g.fillStyle = lit ? '#ffe9a8' : 'rgba(30,50,70,.85)';
+    g.fillRect(x,y,14,16);
+  }
+  g.fillStyle='rgba(255,120,90,.9)'; g.fillRect(0,244,128,12); // 底商雨棚带
+  const t=new THREE.CanvasTexture(c); t.colorSpace=THREE.SRGBColorSpace;
+  return t;
+}
+const PASTELS=[0xffb3ab,0xfdffb6,0x9bf6ff,0xa0c4ff,0xffc6ff,0xbd9be3,0xcaffbf,0xffd6a5];
+const buildingMats = PASTELS.map(p=>new THREE.MeshLambertMaterial({map:windowTexture(p)}));
+function addBuilding(x,z,w,d,h){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d), pick(buildingMats));
+  m.position.set(x,h/2,z); m.castShadow=true; m.receiveShadow=true;
+  scene.add(m);
+  colliders.push({x,z,hw:w/2,hd:d/2});
+  /* 屋顶水箱点缀 */
+  if(Math.random()<.4){
+    const t=new THREE.Mesh(new THREE.CylinderGeometry(1.2,1.2,2,8),
+      new THREE.MeshLambertMaterial({color:0x8d6e63}));
+    t.position.set(x+rand(-w/4,w/4), h+1, z+rand(-d/4,d/4)); t.castShadow=true;
+    scene.add(t);
+  }
+}
+for(let i=0;i<ROAD_X.length-1;i++)for(let j=0;j<ROAD_Z.length-1;j++){
+  const x0=ROAD_X[i]+6, x1=ROAD_X[i+1]-6, z0=ROAD_Z[j]+6, z1=ROAD_Z[j+1]-6;
+  const cx=(x0+x1)/2, cz=(z0+z1)/2;
+  const n = Math.random()<.5?2:1;
+  if(n===1){ addBuilding(cx,cz,rand(28,40),rand(28,40),rand(14,44)); }
+  else{
+    addBuilding(x0+ (x1-x0)*.25, cz, (x1-x0)*.4, rand(26,38), rand(12,40));
+    addBuilding(x0+ (x1-x0)*.75, cz, (x1-x0)*.4, rand(26,38), rand(12,40));
+  }
+}
+/* 海滨大道对面的低层商铺（面向沙滩那侧留空） */
+for(let x=-280;x<=280;x+=70){
+  if(Math.abs(x)<20) continue;
+  addBuilding(x, 108, 44, 26, rand(8,16));
+}
+
+/* 对岸天际线 */
+{
+  const mat = new THREE.MeshLambertMaterial({color:0x7fb2c9});
+  const mat2= new THREE.MeshLambertMaterial({color:0x9cc6d9});
+  for(let i=0;i<46;i++){
+    const h=rand(30,130), w=rand(14,30);
+    const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,w), Math.random()<.5?mat:mat2);
+    m.position.set(rand(-500,500), h/2, rand(560,720));
+    scene.add(m);
+  }
+}
+
+/* ---------------- 棕榈树 ---------------- */
+function makePalm(){
+  const g=new THREE.Group();
+  const trunkMat=new THREE.MeshLambertMaterial({color:0x8a6642});
+  let y=0,ox=0;
+  for(let i=0;i<5;i++){
+    const seg=new THREE.Mesh(new THREE.CylinderGeometry(.28-i*.03,.34-i*.03,1.4,6),trunkMat);
+    ox+=rand(-.06,.14); seg.position.set(ox,y+.7,0); seg.rotation.z=-.06;
+    seg.castShadow=true; g.add(seg); y+=1.32;
+  }
+  const leafMat=new THREE.MeshLambertMaterial({color:0x2e9e4f,side:THREE.DoubleSide});
+  for(let i=0;i<7;i++){
+    const leaf=new THREE.Mesh(new THREE.ConeGeometry(.5,3.4,4),leafMat);
+    leaf.scale.z=.28;
+    const a=i/7*Math.PI*2;
+    leaf.position.set(ox+Math.cos(a)*1.5, y+.2, Math.sin(a)*1.5);
+    leaf.rotation.z=Math.cos(a)*1.25; leaf.rotation.x=-Math.sin(a)*1.25;
+    leaf.castShadow=true; g.add(leaf);
+  }
+  const coco=new THREE.Mesh(new THREE.SphereGeometry(.3,6,5),new THREE.MeshLambertMaterial({color:0x6b4f2e}));
+  coco.position.set(ox,y-.1,0); g.add(coco);
+  return g;
+}
+const palmCount = IS_TOUCH? 26 : 40;
+for(let i=0;i<palmCount;i++){
+  const p=makePalm();
+  const x=rand(-320,320);
+  p.position.set(x, 0, Math.random()<.6 ? BLVD_Z-14 : rand(146,158));
+  p.rotation.y=rand(0,6.28); scene.add(p);
+}
+/* 街灯 */
+for(let x=-280;x<=280;x+=56){
+  const pole=new THREE.Mesh(new THREE.CylinderGeometry(.12,.14,7,6),new THREE.MeshLambertMaterial({color:0x37474f}));
+  pole.position.set(x,3.5,BLVD_Z-9); pole.castShadow=true; scene.add(pole);
+  const bulb=new THREE.Mesh(new THREE.SphereGeometry(.4,8,6),new THREE.MeshBasicMaterial({color:0xfff6c9}));
+  bulb.position.set(x,7.1,BLVD_Z-9); scene.add(bulb);
+}
+
+/* ---------------- 码头 ---------------- */
+{
+  const wood=new THREE.MeshLambertMaterial({color:0x9c7b52});
+  const deck=new THREE.Mesh(new THREE.BoxGeometry(14,1,130),wood);
+  deck.position.set(0,.6,SEA_Z+62); deck.receiveShadow=true; scene.add(deck);
+  for(let z=SEA_Z+8;z<SEA_Z+124;z+=14){
+    const p=new THREE.Mesh(new THREE.CylinderGeometry(.6,.6,3,8),wood);
+    p.position.set(rand(-5,5),-1,z); scene.add(p);
+  }
+  const hut=new THREE.Mesh(new THREE.BoxGeometry(9,6,9),new THREE.MeshLambertMaterial({color:0xff8a65}));
+  hut.position.set(0,4,SEA_Z+118); hut.castShadow=true; scene.add(hut);
+  const roof=new THREE.Mesh(new THREE.ConeGeometry(7.5,4,4),new THREE.MeshLambertMaterial({color:0xd84315}));
+  roof.position.set(0,9,SEA_Z+118); roof.rotation.y=Math.PI/4; scene.add(roof);
+  colliders.push({x:0,z:SEA_Z+118,hw:4.5,hd:4.5});
+}
+/* 小船 */
+const boats=[];
+for(let i=0;i<3;i++){
+  const b=new THREE.Group();
+  const hull=new THREE.Mesh(new THREE.BoxGeometry(6,1.4,2.6),new THREE.MeshLambertMaterial({color:pick([0xffffff,0xffd166,0xef476f])}));
+  hull.position.y=.4; b.add(hull);
+  const mast=new THREE.Mesh(new THREE.CylinderGeometry(.08,.08,5,6),new THREE.MeshLambertMaterial({color:0x8d6e63}));
+  mast.position.y=3; b.add(mast);
+  b.position.set(rand(-260,260), -.1, rand(SEA_Z+40,SEA_Z+180));
+  b.userData={vx:rand(-1.5,1.5)};
+  scene.add(b); boats.push(b);
+}
+/* 云朵 */
+for(let i=0;i<10;i++){
+  const cl=new THREE.Group();
+  const m=new THREE.MeshLambertMaterial({color:0xffffff});
+  for(let k=0;k<4;k++){
+    const s=new THREE.Mesh(new THREE.SphereGeometry(rand(4,8),7,5),m);
+    s.position.set(k*rand(4,7)-8,rand(-1,2),rand(-3,3)); cl.add(s);
+  }
+  cl.position.set(rand(-500,500),rand(70,130),rand(-100,500));
+  scene.add(cl);
+}
+
+/* ============================================================
+   鹈鹕 & 自行车 建模
+   ============================================================ */
+function makeBike(typeKey, colorHex){
+  const t = BIKE_TYPES[typeKey];
+  const g = new THREE.Group();
+  const frameMat = new THREE.MeshLambertMaterial({color:colorHex});
+  const darkMat  = new THREE.MeshLambertMaterial({color:0x22262e});
+  const chrome   = new THREE.MeshLambertMaterial({color:0xd8dee9});
+  const big = typeKey==='penny';
+  const rF = big? .5 : .33, rR = big? .2 : .33;
+  function wheel(r,z){
+    const w=new THREE.Group();
+    const tire=new THREE.Mesh(new THREE.TorusGeometry(r,.05,8,18),darkMat);
+    tire.castShadow=true; w.add(tire);
+    for(let i=0;i<3;i++){
+      const sp=new THREE.Mesh(new THREE.BoxGeometry(r*1.9,.02,.02),chrome);
+      sp.rotation.z=i*Math.PI/3; w.add(sp);
+    }
+    w.position.set(0,r,z);
+    return w;
+  }
+  const wF=wheel(rF,.62), wR=wheel(rR,-.6);
+  g.add(wF,wR);
+  /* 车架 */
+  function tube(a,b,mat){
+    const dir=new THREE.Vector3().subVectors(b,a);
+    const len=dir.length();
+    const m=new THREE.Mesh(new THREE.CylinderGeometry(.035,.035,len,6),mat);
+    m.position.copy(a).addScaledVector(dir,.5);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),dir.normalize());
+    m.castShadow=true; g.add(m);
+  }
+  const V=(x,y,z)=>new THREE.Vector3(x,y,z);
+  tube(V(0,rR,-.6), V(0,.62,-.1), frameMat);          // 座管
+  tube(V(0,.62,-.1), V(0,.72,.5), frameMat);          // 上管
+  tube(V(0,rR,-.6), V(0,.5,.3), frameMat);            // 下管
+  tube(V(0,.5,.3), V(0,rF,.62), chrome);              // 前叉
+  /* 车把 */
+  const bar=new THREE.Mesh(new THREE.CylinderGeometry(.03,.03,.62,6),chrome);
+  bar.rotation.z=Math.PI/2; bar.position.set(0,.95,.5); g.add(bar);
+  /* 座垫 */
+  const seat=new THREE.Mesh(new THREE.BoxGeometry(.16,.06,.3),darkMat);
+  seat.position.set(0,.78,-.18); g.add(seat);
+  /* 曲柄 */
+  const crank=new THREE.Group(); crank.position.set(0,.42,-.05);
+  const pedal1=new THREE.Mesh(new THREE.BoxGeometry(.2,.03,.08),darkMat);
+  pedal1.position.x=.16; crank.add(pedal1);
+  const pedal2=pedal1.clone(); pedal2.position.x=-.16; crank.add(pedal2);
+  g.add(crank);
+  g.userData={wF,wR,crank};
+  return g;
+}
+
+function makePelican(opts={}){
+  const {body=0xffffff, beak=0xff9f43, cap=false, glasses=false, bandana=null}=opts;
+  const g=new THREE.Group();
+  const bMat=new THREE.MeshLambertMaterial({color:body});
+  const bkMat=new THREE.MeshLambertMaterial({color:beak});
+  const pouchMat=new THREE.MeshLambertMaterial({color:0xffc078});
+  /* 身体 */
+  const bodyM=new THREE.Mesh(new THREE.SphereGeometry(.34,12,10),bMat);
+  bodyM.scale.set(1,.92,1.3); bodyM.position.y=.62; bodyM.castShadow=true; g.add(bodyM);
+  /* 尾巴 */
+  const tail=new THREE.Mesh(new THREE.ConeGeometry(.16,.4,6),bMat);
+  tail.rotation.x=Math.PI/2.3; tail.position.set(0,.68,-.48); g.add(tail);
+  /* 翅膀 */
+  const wings=[];
+  for(const s of [-1,1]){
+    const w=new THREE.Mesh(new THREE.SphereGeometry(.24,10,8),bMat);
+    w.scale.set(.32,.75,1.05); w.position.set(s*.3,.66,-.02);
+    w.castShadow=true; g.add(w); wings.push(w);
+  }
+  /* 脖子+头 */
+  const neck=new THREE.Mesh(new THREE.CylinderGeometry(.08,.11,.4,8),bMat);
+  neck.position.set(0,.95,.18); neck.rotation.x=.5; g.add(neck);
+  const head=new THREE.Mesh(new THREE.SphereGeometry(.19,10,8),bMat);
+  head.position.set(0,1.16,.3); head.castShadow=true; g.add(head);
+  /* 大嘴 + 喉囊（灵魂所在） */
+  const beakU=new THREE.Mesh(new THREE.ConeGeometry(.09,.62,8),bkMat);
+  beakU.rotation.x=Math.PI/2; beakU.position.set(0,1.14,.68); g.add(beakU);
+  const pouch=new THREE.Mesh(new THREE.SphereGeometry(.17,10,8),pouchMat);
+  pouch.scale.set(.72,.55,1.5); pouch.position.set(0,1.04,.55); g.add(pouch);
+  /* 眼睛 */
+  for(const s of [-1,1]){
+    const e=new THREE.Mesh(new THREE.SphereGeometry(.035,6,5),
+      new THREE.MeshBasicMaterial({color:0x111111}));
+    e.position.set(s*.1,1.24,.4); g.add(e);
+  }
+  if(glasses){
+    const gl=new THREE.Mesh(new THREE.BoxGeometry(.3,.08,.06),
+      new THREE.MeshLambertMaterial({color:0x14181f}));
+    gl.position.set(0,1.22,.42); g.add(gl);
+  }
+  if(cap){
+    const c=new THREE.Mesh(new THREE.CylinderGeometry(.16,.18,.14,10),
+      new THREE.MeshLambertMaterial({color:0x1d3f8f}));
+    c.position.set(0,1.34,.28); g.add(c);
+    const brim=new THREE.Mesh(new THREE.BoxGeometry(.24,.03,.18),
+      new THREE.MeshLambertMaterial({color:0x101820}));
+    brim.position.set(0,1.28,.44); g.add(brim);
+  }
+  if(bandana!==null){
+    const bd=new THREE.Mesh(new THREE.TorusGeometry(.14,.045,6,12),
+      new THREE.MeshLambertMaterial({color:bandana}));
+    bd.rotation.x=Math.PI/2-.4; bd.position.set(0,1.0,.24); g.add(bd);
+  }
+  /* 腿（脚蹬动画） */
+  const legs=[];
+  for(const s of [-1,1]){
+    const hip=new THREE.Group(); hip.position.set(s*.14,.5,.05);
+    const thigh=new THREE.Mesh(new THREE.CylinderGeometry(.035,.03,.3,6),bkMat);
+    thigh.position.y=-.15; hip.add(thigh);
+    const shin=new THREE.Mesh(new THREE.CylinderGeometry(.03,.025,.28,6),bkMat);
+    shin.position.set(0,-.42,.08); shin.rotation.x=.5; hip.add(shin);
+    const foot=new THREE.Mesh(new THREE.BoxGeometry(.09,.03,.2),bkMat);
+    foot.position.set(0,-.54,.16); hip.add(foot);
+    g.add(hip); legs.push(hip);
+  }
+  g.userData={wings,legs,pouch};
+  return g;
+}
+
+/* ---------------- 玩家 ---------------- */
+const player = {
+  pos:new THREE.Vector3(-60,0,BLVD_Z),
+  heading:Math.PI/2,        // 朝 +X
+  speed:0, lean:0, steer:0,
+  typeKey:'cruiser', color:0x18b7a5,
+  money:0, wanted:0, kicks:0, steals:0, escapes:0,
+  locked:false, crank:0,
+};
+const playerRig=new THREE.Group(); scene.add(playerRig);
+const leanGroup=new THREE.Group(); playerRig.add(leanGroup);
+let playerBike=null, playerPeli=null;
+
+function equipBike(typeKey,colorHex){
+  if(playerBike) leanGroup.remove(playerBike);
+  if(playerPeli) leanGroup.remove(playerPeli);
+  player.typeKey=typeKey; player.color=colorHex;
+  playerBike=makeBike(typeKey,colorHex);
+  playerPeli=makePelican({body:0xffffff, glasses:true, bandana:0xff5d8f});
+  playerPeli.position.set(0,.1,-.12);
+  leanGroup.add(playerBike, playerPeli);
+  $('bikeName').textContent='🚲 '+BIKE_TYPES[typeKey].name;
+}
+equipBike('cruiser',0x18b7a5);
+
+/* ---------------- NPC 鹈鹕 ---------------- */
+const NPC_SKINS=[
+  {body:0xf5f5f5,glasses:true, bandana:0x18b7a5},
+  {body:0xe8e0d0,glasses:false,bandana:0xff5d8f},
+  {body:0xffffff,cap:false,    bandana:0xffd166},
+  {body:0xd9d9d9,glasses:true, bandana:0x9b5de5},
+  {body:0xfff0e0,glasses:false,bandana:0x00bbf9},
+  {body:0xefefef,glasses:true, bandana:0x2ec4b6},
+];
+const npcs=[];
+function randomIntersection(){
+  return new THREE.Vector3(pick(ROAD_X),0,pick(ROAD_Z));
+}
+function makeNPC(bikeType, pos){
+  const skin=pick(NPC_SKINS);
+  const color=pick(BIKE_TYPES[bikeType].colors);
+  const bike=makeBike(bikeType,color);
+  const peli=makePelican(skin);
+  peli.position.set(0,.1,-.12);
+  const rig=new THREE.Group(); rig.add(bike,peli);
+  const n={
+    rig, bike, peli, bikeType, color,
+    pos:(pos||randomIntersection()).clone(),
+    heading:rand(0,6.28), speed:rand(6,8.5),
+    target:randomIntersection(),
+    state:'ride', vel:new THREE.Vector3(), spin:new THREE.Vector3(),
+    t:0, phase:rand(0,6.28),
+  };
+  rig.position.copy(n.pos);
+  scene.add(rig); npcs.push(n);
+  return n;
+}
+for(let i=0;i<(IS_TOUCH?7:10);i++){
+  makeNPC(pick(typeKeys), i===0? new THREE.Vector3(10,0,BLVD_Z) : null);
+}
+
+/* 沙滩晒太阳的鹈鹕 */
+for(let i=0;i<6;i++){
+  const p=makePelican(pick(NPC_SKINS));
+  p.position.set(rand(-300,300),0,rand(148,160));
+  p.rotation.y=rand(0,6.28);
+  p.scale.setScalar(1.1);
+  scene.add(p);
+}
+
+/* ---------------- 巡逻队 ---------------- */
+const police=[];
+function makePolice(){
+  const bike=makeBike('chopper',0x1d3f8f);
+  const peli=makePelican({body:0xe8e8e8,cap:true});
+  peli.position.set(0,.1,-.12);
+  /* 警灯 */
+  const light=new THREE.Mesh(new THREE.SphereGeometry(.12,8,6),
+    new THREE.MeshBasicMaterial({color:0x3399ff}));
+  light.position.set(0,1.15,-.5); bike.add(light);
+  const rig=new THREE.Group(); rig.add(bike,peli);
+  const n={rig,bike,peli,light,pos:randomIntersection().clone(),heading:0,speed:0,state:'chase',t:0};
+  scene.add(rig); police.push(n);
+  return n;
+}
+function clearPolice(){ for(const p of police) scene.remove(p.rig); police.length=0; }
+
+/* ---------------- 羽毛粒子 ---------------- */
+const FEATHERS=160;
+const featherGeo=new THREE.BufferGeometry();
+const fPos=new Float32Array(FEATHERS*3), fVel=new Float32Array(FEATHERS*3), fLife=new Float32Array(FEATHERS);
+featherGeo.setAttribute('position',new THREE.BufferAttribute(fPos,3).setUsage(THREE.DynamicDrawUsage));
+{
+  const c=document.createElement('canvas'); c.width=c.height=32;
+  const g=c.getContext('2d');
+  g.fillStyle='#fff'; g.beginPath(); g.ellipse(16,16,13,7,.6,0,7); g.fill();
+  const tex=new THREE.CanvasTexture(c);
+  const fm=new THREE.PointsMaterial({size:.42,map:tex,transparent:true,depthWrite:false,opacity:.95});
+  const pts=new THREE.Points(featherGeo,fm); pts.frustumCulled=false; scene.add(pts);
+}
+let fCursor=0;
+function featherBurst(p,n=22,spread=6){
+  for(let i=0;i<n;i++){
+    const k=fCursor=(fCursor+1)%FEATHERS;
+    fPos[k*3]=p.x+rand(-.4,.4); fPos[k*3+1]=p.y+rand(.4,1.4); fPos[k*3+2]=p.z+rand(-.4,.4);
+    fVel[k*3]=rand(-spread,spread); fVel[k*3+1]=rand(2,7); fVel[k*3+2]=rand(-spread,spread);
+    fLife[k]=rand(.8,1.6);
+  }
+}
+function updateFeathers(dt){
+  for(let k=0;k<FEATHERS;k++){
+    if(fLife[k]<=0){ fPos[k*3+1]=-50; continue; }
+    fLife[k]-=dt;
+    fVel[k*3+1]-=6*dt;
+    fPos[k*3]+=fVel[k*3]*dt; fPos[k*3+1]+=fVel[k*3+1]*dt; fPos[k*3+2]+=fVel[k*3+2]*dt;
+    if(fPos[k*3+1]<0.05){ fPos[k*3+1]=0.05; fVel[k*3+1]*=.3; }
+  }
+  featherGeo.attributes.position.needsUpdate=true;
+}
+
+/* ============================================================
+   音效 & 原创配乐（WebAudio 合成）
+   ============================================================ */
+let AC=null, musicGain=null, sfxGain=null, muted=false;
+function initAudio(){
+  if(AC) return;
+  AC=new (window.AudioContext||window.webkitAudioContext)();
+  musicGain=AC.createGain(); musicGain.gain.value=.5; musicGain.connect(AC.destination);
+  sfxGain=AC.createGain(); sfxGain.gain.value=.9; sfxGain.connect(AC.destination);
+  startMusic();
+}
+function tone(freq,t,dur,type='sine',vol=.3,dest){
+  if(!AC)return;
+  const o=AC.createOscillator(), g=AC.createGain();
+  o.type=type; o.frequency.value=freq;
+  g.gain.setValueAtTime(0,t);
+  g.gain.linearRampToValueAtTime(vol,t+.012);
+  g.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(g); g.connect(dest||sfxGain);
+  o.start(t); o.stop(t+dur+.05);
+}
+function noise(t,dur,vol=.3,hp=800){
+  if(!AC)return;
+  const len=AC.sampleRate*dur, buf=AC.createBuffer(1,len,AC.sampleRate);
+  const d=buf.getChannelData(0);
+  for(let i=0;i<len;i++) d[i]=(Math.random()*2-1)*(1-i/len);
+  const src=AC.createBufferSource(); src.buffer=buf;
+  const f=AC.createBiquadFilter(); f.type='highpass'; f.frequency.value=hp;
+  const g=AC.createGain(); g.gain.value=vol;
+  src.connect(f); f.connect(g); g.connect(sfxGain); src.start(t);
+}
+const SFX={
+  bell(){ if(!AC)return; const t=AC.currentTime; tone(2300,t,.3,'sine',.25); tone(2900,t+.12,.4,'sine',.2); },
+  kick(){ if(!AC)return; const t=AC.currentTime; noise(t,.25,.5,300); tone(90,t,.25,'sine',.5); tone(600,t+.05,.2,'sawtooth',.12); },
+  poof(){ if(!AC)return; const t=AC.currentTime; noise(t,.35,.35,1200); },
+  thud(v=1){ if(!AC)return; const t=AC.currentTime; tone(70,t,.2,'sine',.4*v); noise(t,.12,.2*v,200); },
+  steal(){ if(!AC)return; const t=AC.currentTime; [880,1108,1318,1760].forEach((f,i)=>tone(f,t+i*.07,.18,'square',.12)); },
+  quack(){ if(!AC)return; const t=AC.currentTime; tone(500,t,.12,'square',.2); tone(380,t+.13,.18,'square',.2); },
+  escape(){ if(!AC)return; const t=AC.currentTime; [660,880,990,1320].forEach((f,i)=>tone(f,t+i*.09,.25,'triangle',.2)); },
+  bust(){ if(!AC)return; const t=AC.currentTime; tone(440,t,.4,'sawtooth',.25); tone(330,t+.4,.5,'sawtooth',.25); },
+};
+/* 原创配乐：阳光放克循环 F–Dm–Bb–C */
+let musicTimer=null, mStep=0, mNext=0;
+const CHORDS=[
+  [174.61,220,261.63,329.63],  // Fmaj7
+  [146.83,174.61,220,261.63],  // Dm7
+  [116.54,174.61,233.08,293.66],// Bbmaj7
+  [130.81,164.81,196,246.94],  // C
+];
+const BASS_PAT=[0,-1,0,-1,7,-1,0,10];
+function playMusicStep(s,t){
+  const bar=Math.floor(s/16)%4, st=s%16;
+  const chord=CHORDS[bar];
+  /* 底鼓 + 军鼓感 */
+  if(st%4===0) tone(55,t,.18,'sine',.55,musicGain);
+  if(st===4||st===12){ noise(t,.1,.18,900); }
+  /* 踩镲 */
+  if(st%2===0) noise(t,.04,.06,5000);
+  /* 反拍和弦（reggae skank） */
+  if(st%4===2) chord.forEach((f,i)=>tone(f,t,.22,'square',.045,musicGain));
+  /* 贝斯 */
+  const bp=BASS_PAT[st%8];
+  if(bp>=0) tone(chord[0]/2*Math.pow(2,bp/12),t,.24,'triangle',.3,musicGain);
+  /* 稀疏旋律点缀 */
+  if(bar===0&&st===6) tone(chord[3]*2,t,.3,'triangle',.1,musicGain);
+  if(bar===2&&st===14) tone(chord[3]*2,t,.3,'triangle',.1,musicGain);
+}
+function startMusic(){
+  mNext=AC.currentTime+.1; mStep=0;
+  musicTimer=setInterval(()=>{
+    if(!AC||muted) return;
+    while(mNext<AC.currentTime+.25){
+      playMusicStep(mStep,mNext);
+      mStep=(mStep+1)%64; mNext+=60/96/2;
+    }
+  },90);
+}
+/* 警笛 */
+let sirenTimer=null;
+function sirenStart(){
+  if(sirenTimer||!AC)return;
+  let hi=false;
+  sirenTimer=setInterval(()=>{ if(!muted&&game.running&&!game.paused) tone(hi?880:660,AC.currentTime,.32,'sawtooth',.06); hi=!hi; },330);
+}
+function sirenStop(){ if(sirenTimer){clearInterval(sirenTimer);sirenTimer=null;} }
+
+/* ============================================================
+   输入（键盘 + 触屏）
+   ============================================================ */
+const keys={};
+addEventListener('keydown',e=>{
+  keys[e.code]=true;
+  if(e.code==='KeyK') doKick();
+  if(e.code==='KeyE') doGrab();
+  if(e.code==='KeyB') SFX.bell();
+  if(e.code==='Escape'||e.code==='KeyP') togglePause();
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
+});
+addEventListener('keyup',e=>keys[e.code]=false);
+
+const touchState={active:false,id:null,ox:0,oy:0,dx:0,dy:0};
+const btnState={kick:false,grab:false,brake:false,boost:false};
+if(IS_TOUCH) $('touch').style.display='block', $('muteBtn').style.display='flex';
+
+const joy=$('joy'), knob=$('joyKnob');
+function joyPos(t){ const r=joy.getBoundingClientRect(); return {x:t.clientX-r.left, y:t.clientY-r.top, rad:r.width/2}; }
+addEventListener('touchstart',e=>{
+  for(const t of e.changedTouches){
+    const p=joyPos(t);
+    if(Math.hypot(p.x-r2(),0)===0){}
+  }
+},{passive:false});
+function r2(){return 0;}
+addEventListener('touchmove',e=>{
+  for(const t of e.changedTouches){
+    if(t.identifier===touchState.id){
+      e.preventDefault();
+      const p=joyPos(t);
+      const dx=clamp(p.x-touchState.ox,-50,50), dy=clamp(p.y-touchState.oy,-50,50);
+      touchState.dx=dx/50; touchState.dy=dy/50;
+      knob.style.transform=`translate(calc(-50% + ${dx}px),calc(-50% + ${dy}px))`;
+    }
+  }
+},{passive:false});
+function joyEnd(e){
+  for(const t of e.changedTouches){
+    if(t.identifier===touchState.id){
+      touchState.id=null; touchState.active=false; touchState.dx=0; touchState.dy=0;
+      knob.style.transform='translate(-50%,-50%)';
+    }
+  }
+}
+addEventListener('touchend',joyEnd); addEventListener('touchcancel',joyEnd);
+function bindBtn(id,key){
+  const el=$(id);
+  el.addEventListener('touchstart',e=>{e.preventDefault();btnState[key]=true;
+    if(key==='kick')doKick(); if(key==='grab')doGrab();},{passive:false});
+  el.addEventListener('touchend',e=>{e.preventDefault();btnState[key]=false;},{passive:false});
+}
+bindBtn('bKick','kick'); bindBtn('bGrab','grab'); bindBtn('bBrake','brake'); bindBtn('bBoost','boost');
+$('bPause').addEventListener('touchstart',e=>{e.preventDefault();togglePause();},{passive:false});
+
+function readInput(){
+  const boost = keys['ShiftLeft']||keys['ShiftRight']||btnState.boost;
+  let throttle = (keys['KeyW']||keys['ArrowUp'])?1:0;
+  let brake = (keys['KeyS']||keys['ArrowDown']||btnState.brake)?1:0;
+  let steer = ((keys['KeyA']||keys['ArrowLeft'])?-1:0)+((keys['KeyD']||keys['ArrowRight'])?1:0);
+  if(touchState.active){
+    throttle=Math.max(throttle, clamp(-touchState.dy,0,1));
+    brake=Math.max(brake, clamp(touchState.dy,0,1));
+    steer=clamp(steer+touchState.dx*1.4,-1,1);
+  }
+  return {throttle,brake,steer,boost};
+}
+
+/* ============================================================
+   交互：踹飞 / 抢车
+   ============================================================ */
+let nearestNPC=null, nearestDist=99;
+function findTarget(){
+  nearestNPC=null; nearestDist=99;
+  for(const n of npcs){
+    if(n.state!=='ride')continue;
+    const d=n.pos.distanceTo(player.pos);
+    if(d<nearestDist){nearestDist=d;nearestNPC=n;}
+  }
+}
+function comicPop(text,worldPos,color){
+  const v=worldPos.clone().project(camera);
+  if(v.z>1)return;
+  const el=document.createElement('div');
+  el.className='comic'; el.textContent=text;
+  if(color)el.style.color=color;
+  el.style.left=((v.x*.5+.5)*innerWidth)+'px';
+  el.style.top=((-v.y*.5+.5)*innerHeight)+'px';
+  document.body.appendChild(el);
+  setTimeout(()=>el.remove(),1000);
+}
+function flyNPC(n, power=1){
+  n.state='fly'; n.t=0;
+  const fwd=new THREE.Vector3(Math.sin(player.heading),0,Math.cos(player.heading));
+  n.vel.copy(fwd).multiplyScalar(14*power).add(new THREE.Vector3(rand(-3,3),rand(9,13),rand(-3,3)));
+  n.spin.set(rand(-9,9),rand(-9,9),rand(-9,9));
+  featherBurst(n.pos,26,7);
+  SFX.kick(); setTimeout(()=>SFX.poof(),120);
+}
+function doKick(){
+  if(!game.running||game.paused||player.locked)return;
+  if(nearestNPC&&nearestDist<6){
+    player.kicks++; player.money+=25;
+    flyNPC(nearestNPC,1);
+    comicPop(pick(['BONK!','砰!','POW!','飞咯~']),nearestNPC.pos.clone().add(new THREE.Vector3(0,1.6,0)));
+    updateHUD();
+  }
+}
+function doGrab(){
+  if(!game.running||game.paused||player.locked)return;
+  if(nearestNPC&&nearestDist<6){
+    const n=nearestNPC;
+    const oldType=player.typeKey, oldColor=player.color;
+    player.steals++; player.money+=100*(player.wanted+1);
+    /* NPC 拿着你的旧车一起飞 —— 最好笑的部分 */
+    equipBike(n.bikeType,n.color);
+    n.bikeType=oldType; n.color=oldColor;
+    SFX.steal(); SFX.quack();
+    comicPop(pick(['WHAM!','到手!','NICE!']),player.pos.clone().add(new THREE.Vector3(0,2,0)),'#ffd166');
+    flyNPC(n,.8);
+    if(player.wanted<3){ player.wanted=Math.min(3,player.wanted+1); }
+    spawnPoliceIfNeeded();
+    updateHUD();
+  }
+}
+function bumpNPC(n){
+  n.state='down'; n.t=0;
+  featherBurst(n.pos,20,5);
+  SFX.thud(1.2);
+  comicPop(pick(['OOF!','哎哟!','FWOOSH!']),n.pos.clone().add(new THREE.Vector3(0,1.8,0)));
+}
+
+/* ---------------- 警匪循环 ---------------- */
+let escapeTimer=0;
+function spawnPoliceIfNeeded(){
+  const want=Math.min(3,player.wanted);
+  while(police.length<want && police.length<3){
+    const p=makePolice();
+    /* 从远处路口出现 */
+    let spot=randomIntersection();
+    for(let i=0;i<8&&spot.distanceTo(player.pos)<80;i++)spot=randomIntersection();
+    p.pos.copy(spot);
+  }
+}
+function arrest(){
+  player.locked=true;
+  SFX.bust(); sirenStop();
+  player.money=Math.max(0,player.money-50);
+  $('arrestStats').textContent=`罚款 $50 · 当前资产 $${player.money}`;
+  $('arrestScreen').style.display='flex';
+  $('flash').style.opacity=.8;
+  setTimeout(()=>$('flash').style.opacity=0,120);
+}
+$('respawnBtn').addEventListener('click',()=>{
+  $('arrestScreen').style.display='none';
+  player.locked=false;
+  player.wanted=0; escapeTimer=0;
+  clearPolice();
+  equipBike('cruiser',0x18b7a5);
+  let spot=randomIntersection();
+  for(let i=0;i<10&&Math.abs(spot.z-BLVD_Z)>60;i++)spot=randomIntersection();
+  player.pos.copy(spot); player.speed=0;
+  updateHUD(); showTip('重出江湖！这次偷个更贵的 🚲');
+});
+
+/* ============================================================
+   更新逻辑
+   ============================================================ */
+const fwdV=new THREE.Vector3();
+function collideAABB(pos,r){
+  for(const c of colliders){
+    const dx=pos.x-c.x, dz=pos.z-c.z;
+    const ox=c.hw+r-Math.abs(dx), oz=c.hd+r-Math.abs(dz);
+    if(ox>0&&oz>0){
+      if(ox<oz){ pos.x+= dx>0?ox:-ox; }
+      else{ pos.z+= dz>0?oz:-oz; }
+      return true;
+    }
+  }
+  return false;
+}
+function updatePlayer(dt,inp){
+  const t=BIKE_TYPES[player.typeKey];
+  const boost=inp.boost?1.35:1;
+  const maxS=t.max*boost;
+  if(inp.throttle>0){
+    player.speed+=t.acc*inp.throttle*boost*dt*(1.12-player.speed/maxS);
+  }
+  if(inp.brake>0){
+    if(player.speed>1)player.speed-=26*dt;
+    else player.speed=Math.max(player.speed-6*dt,-7);
+  }
+  if(inp.throttle<=0&&inp.brake<=0){
+    player.speed-=Math.sign(player.speed)*Math.min(Math.abs(player.speed),3.4*dt);
+  }
+  player.speed=clamp(player.speed,-7,maxS+.5);
+  /* 转向（速度敏感，倒车反向） */
+  const sf=clamp(player.speed/7,-1,1);
+  player.steer=lerp(player.steer,inp.steer,1-Math.pow(.0001,dt));
+  player.heading+=player.steer*t.turn*dt*sf;
+  player.lean=lerp(player.lean,-player.steer*clamp(player.speed/14,0,1)*.4,1-Math.pow(.001,dt));
+  /* 位移 */
+  fwdV.set(Math.sin(player.heading),0,Math.cos(player.heading));
+  player.pos.addScaledVector(fwdV,player.speed*dt);
+  player.pos.x=clamp(player.pos.x,WORLD.xMin,WORLD.xMax);
+  player.pos.z=clamp(player.pos.z,WORLD.zMin,WORLD.zMax);
+  if(collideAABB(player.pos,.85)){
+    if(Math.abs(player.speed)>9){ SFX.thud(.8); featherBurst(player.pos,6,3); }
+    player.speed*=-.2;
+  }
+  /* 姿态 */
+  playerRig.position.copy(player.pos);
+  playerRig.rotation.y=player.heading;
+  leanGroup.rotation.z=player.lean;
+  /* 车轮 / 曲柄动画 */
+  const spin=player.speed*dt/.33;
+  playerBike.userData.wF.rotation.x-=spin;
+  playerBike.userData.wR.rotation.x-=spin;
+  player.crank+=player.speed*dt*2.4;
+  playerBike.userData.crank.rotation.x=player.crank;
+  const legs=playerPeli.userData.legs;
+  legs[0].rotation.x=Math.sin(player.crank)*.55*clamp(Math.abs(player.speed)/4,.2,1);
+  legs[1].rotation.x=Math.sin(player.crank+Math.PI)*.55*clamp(Math.abs(player.speed)/4,.2,1);
+  /* 摄像机 */
+  const camDist=7+Math.abs(player.speed)*.06, camH=3+Math.abs(player.speed)*.02;
+  const camTarget=new THREE.Vector3(
+    player.pos.x-fwdV.x*camDist, camH, player.pos.z-fwdV.z*camDist);
+  camera.position.lerp(camTarget,1-Math.pow(.0008,dt));
+  camera.lookAt(player.pos.x+fwdV.x*5,1.4,player.pos.z+fwdV.z*5);
+  const targetFov=70+clamp(player.speed,0,40)*(inp.boost?1.1:.7);
+  camera.fov=lerp(camera.fov,targetFov,1-Math.pow(.01,dt));
+  camera.updateProjectionMatrix();
+  $('speedlines').style.opacity=clamp((Math.abs(player.speed)-14)/20,0,.9);
+}
+
+function updateNPCs(dt){
+  for(const n of npcs){
+    if(n.state==='ride'){
+      const dir=new THREE.Vector3().subVectors(n.target,n.pos); dir.y=0;
+      const d=dir.length();
+      if(d<3){ n.target=randomIntersection(); }
+      else{
+        dir.normalize();
+        const wantH=Math.atan2(dir.x,dir.z);
+        let dh=wantH-n.heading;
+        while(dh>Math.PI)dh-=Math.PI*2; while(dh<-Math.PI)dh+=Math.PI*2;
+        n.heading+=clamp(dh,-2*dt,2*dt);
+        n.pos.addScaledVector(new THREE.Vector3(Math.sin(n.heading),0,Math.cos(n.heading)),n.speed*dt);
+      }
+      n.rig.position.copy(n.pos);
+      n.rig.rotation.y=n.heading;
+      n.phase+=n.speed*dt*2.4;
+      const legs=n.peli.userData.legs;
+      legs[0].rotation.x=Math.sin(n.phase)*.5; legs[1].rotation.x=Math.sin(n.phase+Math.PI)*.5;
+      n.bike.userData.wF.rotation.x-=n.speed*dt/.33;
+      n.bike.userData.wR.rotation.x-=n.speed*dt/.33;
+      /* 被玩家高速撞到 */
+      const dp=n.pos.distanceTo(player.pos);
+      if(dp<1.7&&Math.abs(player.speed)>7&&!player.locked){ bumpNPC(n); }
+    }
+    else if(n.state==='fly'){
+      n.t+=dt;
+      n.vel.y-=22*dt;
+      n.pos.addScaledVector(n.vel,dt);
+      n.rig.rotation.x+=n.spin.x*dt; n.rig.rotation.y+=n.spin.y*dt; n.rig.rotation.z+=n.spin.z*dt;
+      n.rig.position.copy(n.pos);
+      /* 翅膀狂扇 */
+      const w=n.peli.userData.wings;
+      w[0].rotation.z=Math.sin(n.t*30)*.9; w[1].rotation.z=-Math.sin(n.t*30)*.9;
+      if(n.pos.y<=0&&n.vel.y<0){
+        n.pos.y=0; n.state='down'; n.t=0;
+        n.vel.set(0,0,0);
+        featherBurst(n.pos,14,4); SFX.thud(1.1);
+        comicPop(pick(['啪!','BONK','咕!']),n.pos.clone().add(new THREE.Vector3(0,1.5,0)));
+      }
+    }
+    else if(n.state==='down'){
+      n.t+=dt;
+      n.rig.rotation.x=lerp(n.rig.rotation.x,-Math.PI/2,dt*6);
+      const w=n.peli.userData.wings;
+      w[0].rotation.z=Math.sin(n.t*14)*.5; w[1].rotation.z=-Math.sin(n.t*14)*.5;
+      if(n.t>2.2){
+        /* 灰溜溜地换个路口重生 */
+        n.state='ride'; n.t=0;
+        n.rig.rotation.set(0,0,0);
+        let spot=randomIntersection();
+        for(let i=0;i<8&&spot.distanceTo(player.pos)<40;i++)spot=randomIntersection();
+        n.pos.copy(spot); n.rig.position.copy(spot);
+        w[0].rotation.z=0; w[1].rotation.z=0;
+      }
+    }
+  }
+}
+
+function updatePolice(dt){
+  let closest=999;
+  for(const p of police){
+    const dir=new THREE.Vector3().subVectors(player.pos,p.pos); dir.y=0;
+    const d=dir.length(); closest=Math.min(closest,d);
+    const wantH=Math.atan2(dir.x,dir.z);
+    let dh=wantH-p.heading;
+    while(dh>Math.PI)dh-=Math.PI*2; while(dh<-Math.PI)dh+=Math.PI*2;
+    p.heading+=clamp(dh,-2.4*dt,2.4*dt);
+    const want=Math.min(BIKE_TYPES.chopper.max, 17+player.wanted*2.5);
+    p.speed=lerp(p.speed,want,dt*.8);
+    p.pos.addScaledVector(new THREE.Vector3(Math.sin(p.heading),0,Math.cos(p.heading)),p.speed*dt);
+    p.pos.x=clamp(p.pos.x,WORLD.xMin,WORLD.xMax);
+    p.pos.z=clamp(p.pos.z,WORLD.zMin,WORLD.zMax);
+    collideAABB(p.pos,.85);
+    p.rig.position.copy(p.pos);
+    p.rig.rotation.y=p.heading;
+    p.bike.userData.wF.rotation.x-=p.speed*dt/.33;
+    p.bike.userData.wR.rotation.x-=p.speed*dt/.33;
+    p.light.material.color.setHex(Math.floor(performance.now()/200)%2?0x3399ff:0xff4444);
+    /* 抓住 */
+    if(d<2.6&&!player.locked&&player.wanted>0) arrest();
+  }
+  /* 甩掉判定 */
+  if(police.length&&player.wanted>0&&!player.locked){
+    if(closest>55){
+      escapeTimer+=dt;
+      if(escapeTimer>4){
+        escapeTimer=0; player.wanted--; player.escapes++; player.money+=200;
+        if(police.length&&player.wanted<police.length){
+          const gone=police.pop(); scene.remove(gone.rig);
+        }
+        SFX.escape();
+        showBanner('😎 甩掉巡逻队！ +$200');
+        updateHUD();
+      }
+    } else escapeTimer=Math.max(0,escapeTimer-dt);
+  }
+  if(police.length) sirenStart(); else sirenStop();
+}
+
+/* ---------------- 环境动画 ---------------- */
+let envT=0;
+function updateEnvironment(dt){
+  envT+=dt;
+  /* 海浪 */
+  const pos=seaGeo.attributes.position, base=seaGeo.userData.base;
+  for(let i=0;i<pos.count;i++){
+    const x=base[i*3], z=base[i*3+2];
+    pos.setY(i, Math.sin(x*.045+envT*1.4)*.35 + Math.sin(z*.06+envT*1.1)*.28);
+  }
+  pos.needsUpdate=true;
+  scene.userData.foam.material.opacity=.4+Math.sin(envT*1.8)*.18;
+  for(const b of boats){
+    b.position.x+=b.userData.vx*dt;
+    if(Math.abs(b.position.x)>300)b.userData.vx*=-1;
+    b.position.y=-.1+Math.sin(envT*1.5+b.position.x)*.2;
+    b.rotation.z=Math.sin(envT+b.position.x)*.05;
+  }
+  /* 太阳阴影跟随玩家 */
+  sun.position.set(player.pos.x+60,110,player.pos.z+40);
+  sun.target.position.copy(player.pos);
+}
+
+/* ---------------- 小地图 ---------------- */
+const mm=$('minimap').getContext('2d');
+function drawMinimap(){
+  const S=150, sc=S/560, ox=S/2, oz=S/2;
+  const toMap=(x,z)=>[ (x-player.pos.x)*sc+ox, (z-player.pos.z)*sc+oz ];
+  mm.fillStyle='#0a5e6e'; mm.fillRect(0,0,S,S);
+  /* 海 */
+  const [,sz]=toMap(0,SEA_Z);
+  mm.fillStyle='#18a7b8'; mm.fillRect(0,sz,S,S-sz);
+  mm.fillStyle='#f6e3b4'; mm.fillRect(0,sz-6,S,6);
+  /* 道路 */
+  mm.strokeStyle='rgba(255,255,255,.5)'; mm.lineWidth=2;
+  for(const x of ROAD_X){ const [mx]=toMap(x,0); mm.beginPath(); mm.moveTo(mx,0); mm.lineTo(mx,S); mm.stroke(); }
+  for(const z of ROAD_Z){ const [,mz]=toMap(0,z); mm.beginPath(); mm.moveTo(0,mz); mm.lineTo(S,mz); mm.stroke(); }
+  const [,bz]=toMap(0,BLVD_Z);
+  mm.strokeStyle='#ffd166'; mm.beginPath(); mm.moveTo(0,bz); mm.lineTo(S,bz); mm.stroke();
+  /* NPC */
+  for(const n of npcs){ if(n.state!=='ride')continue;
+    const [mx,mz]=toMap(n.pos.x,n.pos.z);
+    if(mx<0||mx>S||mz<0||mz>S)continue;
+    mm.fillStyle='#ff8c42'; mm.beginPath(); mm.arc(mx,mz,3,0,7); mm.fill();
+  }
+  /* 警察 */
+  for(const p of police){ const [mx,mz]=toMap(p.pos.x,p.pos.z);
+    if(mx<0||mx>S||mz<0||mz>S)continue;
+    mm.fillStyle=Math.floor(performance.now()/250)%2?'#4dabff':'#ff4d6d';
+    mm.beginPath(); mm.arc(mx,mz,3.5,0,7); mm.fill();
+  }
+  /* 玩家箭头 */
+  mm.save(); mm.translate(ox,oz); mm.rotate(-player.heading+Math.PI);
+  mm.fillStyle='#fff'; mm.beginPath();
+  mm.moveTo(0,-7); mm.lineTo(5,6); mm.lineTo(-5,6); mm.closePath(); mm.fill();
+  mm.restore();
+  /* 圆形遮罩 */
+  mm.globalCompositeOperation='destination-in';
+  mm.beginPath(); mm.arc(S/2,S/2,S/2,0,7); mm.fill();
+  mm.globalCompositeOperation='source-over';
+}
+
+/* ---------------- HUD / 提示 ---------------- */
+function updateHUD(){
+  $('money').textContent='$'+player.money;
+  $('stars').textContent=player.wanted>0?'🚨'.repeat(player.wanted)+' 被盯上了!':'';
+}
+let bannerTimer=null;
+function showBanner(text){
+  const b=$('banner'); b.textContent=text; b.classList.add('show');
+  clearTimeout(bannerTimer);
+  bannerTimer=setTimeout(()=>b.classList.remove('show'),2200);
+}
+const TIPS=[
+  '🌴 沿着海滨大道兜兜风，海风免费',
+  '🚲 靠近橙色标记的鹈鹕，按 E 抢他的车',
+  '🦶 不想偷？按 K 直接送他上天',
+  '💨 按住 Shift 猛蹬加速，甩掉巡逻队',
+  '🚨 被追时跑出 55 米并躲 4 秒就能脱身',
+  '🛎️ 按 B 按铃铛，鹈鹕会被吓一跳',
+];
+let tipIdx=0, tipTimer=null;
+function showTip(text){
+  const t=$('tip'); t.textContent=text||TIPS[tipIdx++%TIPS.length];
+  t.style.opacity=1;
+  clearTimeout(tipTimer);
+  tipTimer=setTimeout(()=>t.style.opacity=0,5000);
+}
+function updatePrompt(){
+  const p=$('prompt');
+  if(nearestNPC&&nearestDist<6&&!player.locked){
+    p.style.display='block';
+    p.innerHTML=`<b>${IS_TOUCH?'点「抢车/踹飞」':'按 E 抢'+BIKE_TYPES[nearestNPC.bikeType].name+' / 按 K 踹飞'}</b>`;
+  } else p.style.display='none';
+}
+
+/* ============================================================
+   游戏流程
+   ============================================================ */
+const game={running:false,paused:false};
+function resetGame(){
+  player.pos.set(-60,0,BLVD_Z); player.heading=Math.PI/2; player.speed=0;
+  player.money=0; player.wanted=0; player.kicks=0; player.steels=0; player.escapes=0;
+  player.locked=false; escapeTimer=0;
+  clearPolice(); equipBike('cruiser',0x18b7a5);
+  for(const n of npcs){ n.state='ride'; n.rig.rotation.set(0,0,0); n.pos.copy(randomIntersection()); n.rig.position.copy(n.pos); }
+  /* 第一个目标就在眼前 —— 开局即好戏 */
+  npcs[0].pos.set(-30,0,BLVD_Z); npcs[0].rig.position.copy(npcs[0].pos);
+  npcs[0].bikeType='bmx'; 
+  updateHUD();
+}
+function startGame(){
+  initAudio();
+  if(AC&&AC.state==='suspended')AC.resume();
+  $('startScreen').style.display='none';
+  $('hud').style.display='block';
+  resetGame();
+  game.running=true; game.paused=false;
+  showTip();
+  setTimeout(()=>{ if(!game.paused) showTip(); },9000);
+}
+function togglePause(){
+  if(!game.running)return;
+  if($('arrestScreen').style.display==='flex')return;
+  game.paused=!game.paused;
+  $('pauseScreen').style.display=game.paused?'flex':'none';
+  $('pauseStats').textContent=`资产 $${player.money} · 偷车 ${player.steels} 次 · 踹飞 ${player.kicks} 只`;
+  if(game.paused&&AC)AC.suspend(); else if(AC)AC.resume();
+}
+$('startBtn').addEventListener('click',startGame);
+$('resumeBtn').addEventListener('click',togglePause);
+$('restartBtn').addEventListener('click',()=>{
+  $('pauseScreen').style.display='none'; game.paused=false;
+  resetGame(); updateHUD(); showTip('重新开局！这次偷辆镀铬浪子 😎');
+  if(AC)AC.resume();
+});
+function setMute(m){
+  muted=m;
+  if(musicGain)musicGain.gain.value=m?0:.5;
+  if(sfxGain)sfxGain.gain.value=m?0:.9;
+  $('muteBtn').textContent=m?'🔇':'🔊';
+  $('muteBtn2').textContent=m?'🔇 音乐：关':'🔊 音乐：开';
+}
+$('muteBtn').addEventListener('click',()=>setMute(!muted));
+$('muteBtn2').addEventListener('click',()=>setMute(!muted));
+
+/* ============================================================
+   主循环
+   ============================================================ */
+const clock=new THREE.Clock();
+function loop(){
+  requestAnimationFrame(loop);
+  const dt=Math.min(clock.getDelta(),.05);
+  updateEnvironment(dt);
+  updateFeathers(dt);
+  if(game.running&&!game.paused){
+    if(!player.locked){
+      updatePlayer(dt,readInput());
+    }else{
+      /* 被抓时镜头缓慢环绕，保留演出感 */
+      const t=performance.now()/1000;
+      camera.position.lerp(new THREE.Vector3(
+        player.pos.x+Math.sin(t)*6, 3.5, player.pos.z+Math.cos(t)*6),dt*2);
+      camera.lookAt(player.pos.x,1,player.pos.z);
+    }
+    updateNPCs(dt);
+    updatePolice(dt);
+    findTarget(); updatePrompt();
+    drawMinimap();
+    $('spd').textContent=Math.round(Math.abs(player.speed)*3.6);
+  }
+  renderer.render(scene,camera);
+}
+loop();
+
+addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+</script>
 </body>
 </html>
